@@ -33,6 +33,15 @@ MANIFEST
 *.spec
 
 
+# Outputs of various tools.
+*.txt
+
+# Dummy environment for testing. Doesn't really work well.
+environment.yml
+
+# Turds.
+.DS_Store
+
 # Installer logs
 pip-log.txt
 pip-delete-this-directory.txt
