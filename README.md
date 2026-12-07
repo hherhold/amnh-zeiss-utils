@@ -60,7 +60,7 @@ If you already know your way around conda, the short version is:
 ```bash
 conda create -n amnh-zeiss-utils --override-channels -c conda-forge python=3.12
 conda activate amnh-zeiss-utils
-pip install globus-sdk pyside6 numpy olefile tifffile pynrrd tqdm vtk
+pip install globus-sdk pyside6 numpy olefile tifffile pynrrd tqdm vtk fast-simplification
 ```
 
 That installs (almost) everything the scripts in this repo need. There may be
@@ -533,8 +533,10 @@ mesh itself.
 usage: segment-to-ply.py [-h] -i INPUT_SEGMENTATION [-s SEGMENT]
                          [-o OUTPUT_PLY_FILE] [-r REFERENCE_VOLUME]
                          [--smoothing FACTOR]
-                         [--method {flying-edges,surface-nets}] [--no-normals]
-                         [--ras] [--ascii] [-l] [-q]
+                         [--method {flying-edges,surface-nets}]
+                         [--downsample N] [--decimate FRACTION |
+                         --target-triangles N] [--skip-memory-check]
+                         [--no-normals] [--ras] [--ascii] [-l] [-q]
 
 Make a PLY surface model of one segment of a Slicer segmentation (.seg.nrrd),
 as Slicer's 'Show 3D' + 'Export to model' would, without Slicer.
@@ -557,6 +559,18 @@ options:
   --method {flying-edges,surface-nets}
                         Surface method, as in Slicer's conversion parameters.
                         Default: flying-edges (Slicer's default).
+  --downsample N        Make the model from the segment at 1/N of its
+                        resolution: each N x N x N block of voxels becomes one
+                        voxel, set if at least half the block is in the
+                        segment. About N^2 times fewer triangles and much less
+                        memory, but structures thinner than about N voxels can
+                        close up or vanish. Default: 1 (full resolution).
+  --decimate FRACTION   Decimate the mesh (fast quadric), removing this
+                        fraction of its triangles: 0.9 keeps 10%. Needs 'pip
+                        install fast-simplification'.
+  --target-triangles N  Decimate the mesh to about N triangles.
+  --skip-memory-check   Decimate even if the mesh looks too big for this
+                        machine's memory.
   --no-normals          Don't compute surface normals (smaller file, less
                         memory; Slicer computes them).
   --ras                 Write RAS coordinates (header 'SPACE=RAS') instead of
@@ -582,6 +596,20 @@ options:
   own geometry, so the volume isn't needed to make the model. If given, only
   its header is read, to warn if the segment lies outside it (which usually
   means mismatched files).
+- **Very large segments:** a big air space segment can make hundreds of
+  millions of triangles, too many for Blender. Two ways to make fewer:
+  - `--downsample N` builds the model from the segment at 1/N resolution:
+    each N x N x N block of voxels counts as in the segment if at least half
+    of it is. That gives roughly N² times fewer triangles and uses much less
+    memory, but structures thinner than about N voxels (fine tracheae, thin
+    walls) can close up or disappear.
+  - `--decimate FRACTION` (0.9 keeps 10% of the triangles) or
+    `--target-triangles N` decimates the finished mesh with fast quadric
+    decimation, the same as running `decimate-ply.py` on the full model but
+    without writing it out first. See `decimate-ply.py` below for the memory
+    it needs; at full resolution a 400-million-triangle mesh needs more than
+    128 GB, so downsample first (e.g. `--downsample 2 --target-triangles
+    20000000`).
 - **`--method surface-nets`** uses `vtkSurfaceNets3D`, Slicer's other
   conversion method: faster, and a different mesh.
   `--no-normals` skips the surface normals, making the file smaller.
@@ -592,7 +620,8 @@ options:
   `.ply` that `make` would think is up to date. `-q` turns off the progress
   output.
 - **Requirements:** `vtk` (`pip install vtk`) in addition to `numpy`,
-  `pynrrd` and `tqdm`. Input can be raw, gzip or bzip2 encoded, with an
+  `pynrrd` and `tqdm`; `fast-simplification` for decimation. It also needs
+  `meshtools.py` (shared with `decimate-ply.py`) in the same folder. Input can be raw, gzip or bzip2 encoded, with an
   attached or detached (`.nhdr`) header.
 
 **Example:**
@@ -608,6 +637,66 @@ saved again:
 ```make
 models/Panthera_endocast.ply: Slicer\ files/Segmentation.seg.nrrd
 	python segment-to-ply.py -q -i "$<" -s endocast -o "$@"
+```
+
+### `decimate-ply.py`
+
+Reduces the number of triangles in a PLY model with fast quadric decimation
+(Sven Forstmann's algorithm, through the `fast-simplification` package,
+`pip install fast-simplification`). On a 2-million-triangle test mesh it took
+2.6 s where VTK's `vtkQuadricDecimation` took 17 s for the same reduction.
+It's the same code `segment-to-ply.py --decimate` uses, so decimating here
+gives exactly the same file as decimating there.
+
+```text
+usage: decimate-ply.py [-h] -i INPUT_PLY_FILE -o OUTPUT_PLY_FILE
+                       (--decimate FRACTION | --target-triangles N)
+                       [--aggressiveness AGGRESSIVENESS] [--skip-memory-check]
+                       [--no-normals] [--ascii] [-q]
+
+Decimate a PLY surface model (fast quadric decimation), keeping its header
+comments such as Slicer's SPACE=LPS.
+
+options:
+  -h, --help            show this help message and exit
+  -i, --input-ply-file INPUT_PLY_FILE
+                        Input .ply model
+  -o, --output-ply-file OUTPUT_PLY_FILE
+                        Output .ply model
+  --decimate FRACTION   Fraction of the triangles to remove: 0.9 keeps 10%.
+  --target-triangles N  Decimate to about N triangles.
+  --aggressiveness AGGRESSIVENESS
+                        How hard the decimation pushes: higher is faster but
+                        less faithful to the shape; low values may stop short
+                        of the target. Default: 7 (the library's default).
+  --skip-memory-check   Decimate even if the mesh looks too big for this
+                        machine's memory.
+  --no-normals          Don't compute surface normals.
+  --ascii               Write an ASCII PLY instead of binary.
+  -q, --quiet           Only print warnings and errors.
+```
+
+- **Comments in the PLY header are kept**, including Slicer's `SPACE=LPS`, so
+  the model still loads in the right place in Slicer. Vertex colors aren't
+  kept.
+- **Clean-up:** fast quadric decimation occasionally folds a small patch into
+  two copies of one triangle, leaving non-manifold edges. Those triangles are
+  removed afterwards; on the test meshes the result was closed and manifold.
+  Normals are then recomputed (`--no-normals` to skip).
+- **Memory:** decimation needs roughly 400 bytes per input triangle on top
+  of the mesh itself (measured at 340-360 bytes on test meshes). The tool
+  estimates this before starting and stops with an error if it's more than
+  about 85% of the machine's RAM, rather than swapping for hours
+  (`--skip-memory-check` overrides this). For bigger meshes, make a smaller
+  one in the first place with `segment-to-ply.py --downsample`.
+- Exits non-zero on any failure and writes through a temporary file, so it
+  works as a Makefile recipe.
+
+**Example:**
+
+```bash
+python decimate-ply.py -i air.ply -o air_20M.ply --target-triangles 20000000
+python decimate-ply.py -i endocast.ply -o endocast_10pct.ply --decimate 0.9
 ```
 
 ### `restore_segmentation_dimensions.py`

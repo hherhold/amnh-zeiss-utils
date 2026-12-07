@@ -26,6 +26,12 @@ per voxel mask), and builds only that surface.
     sinc filter settings Slicer uses.
   - Surface normals are computed as Slicer does (flying edges only), unless
     --no-normals is given.
+  - For very large segments: --downsample N builds the model from the
+    segment at 1/N resolution (N x N x N blocks, majority vote), which cuts
+    triangles and memory sharply but can close up structures thinner than
+    about N voxels; --decimate / --target-triangles decimate the finished
+    mesh (fast quadric, same as decimate-ply.py, which needs 'pip install
+    fast-simplification'). Neither is something Slicer's export does.
   - The model is written in LPS coordinates with a "SPACE=LPS" comment in the
     PLY header, which is what current Slicer versions write by default, so it
     lines up with models saved from Slicer and loads in the right place in
@@ -54,7 +60,6 @@ import bz2
 import math
 import os
 import re
-import resource
 import sys
 import time
 import zlib
@@ -66,13 +71,15 @@ from tqdm import tqdm
 try:
     from vtkmodules.util.numpy_support import numpy_to_vtk, vtk_to_numpy
     from vtkmodules.vtkCommonDataModel import vtkImageData
-    from vtkmodules.vtkFiltersCore import (vtkPolyDataNormals,
-                                           vtkTriangleFilter,
-                                           vtkWindowedSincPolyDataFilter)
+    from vtkmodules.vtkFiltersCore import vtkWindowedSincPolyDataFilter
     from vtkmodules.vtkFiltersGeneral import vtkDiscreteFlyingEdges3D
-    from vtkmodules.vtkIOPLY import vtkPLYWriter
 except ImportError as e:
     sys.exit(f"Error: VTK is needed ('pip install vtk'): {e}")
+
+# Shared with decimate-ply.py; lives next to this script.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from meshtools import (MeshError, compute_normals, decimate,  # noqa: E402
+                       peak_memory_mb, write_ply)
 
 # NRRD type names (including the spec's aliases) to numpy dtypes.
 _NRRD_TO_NUMPY = {}
@@ -357,11 +364,17 @@ class SliceReader:
             ny, nx, self.seg.layers)
 
 
-def read_mask(seg_file, seg, quiet):
+def read_mask(seg_file, seg, quiet, step=1):
     """Read one segment as a uint8 0/1 mask, indexed [z, y, x], covering the
-    segment's voxels plus one empty voxel on every side. Returns (mask,
-    offset), where offset is the file voxel index (i, j, k) of mask[0, 0, 0].
-    Returns (None, None) for an empty segment."""
+    segment's voxels plus one empty voxel on every side.
+
+    With step > 1 the mask is downsampled while reading: each mask voxel
+    covers a step x step x step block of file voxels and is set if at least
+    half of them are in the segment.
+
+    Returns (mask, offset): offset is the file voxel index (i, j, k),
+    possibly fractional, of the center of mask[0, 0, 0]; mask voxels are
+    `step` file voxels apart. Returns (None, None) for an empty segment."""
     nx, ny, nz = seg_file.sizes
     extent = seg['extent']
     if extent is None:
@@ -371,11 +384,16 @@ def read_mask(seg_file, seg, quiet):
     k0, k1 = max(extent[4], 0), min(extent[5], nz - 1)
     if i0 > i1 or j0 > j1 or k0 > k1:
         return None, None
+    n_i, n_j, n_k = [-(-(b - a + 1) // step)        # ceil division
+                     for a, b in ((i0, i1), (j0, j1), (k0, k1))]
 
     # One voxel of zero padding all round, so the surface is always closed
     # (Slicer pads only when the segment touches the border; the surface is
     # the same either way).
-    mask = np.zeros((k1 - k0 + 3, j1 - j0 + 3, i1 - i0 + 3), dtype=np.uint8)
+    mask = np.zeros((n_k + 2, n_j + 2, n_i + 2), dtype=np.uint8)
+    if step > 1:
+        counts = np.zeros((n_j * step, n_i * step), dtype=np.uint16)
+        half = step ** 3 / 2
     first = 0 if seg_file.encoding != 'raw' else k0
     progress = tqdm(total=k1 + 1 - first, desc="Reading", unit="slice",
                     disable=quiet, file=sys.stderr)
@@ -384,8 +402,17 @@ def read_mask(seg_file, seg, quiet):
     try:
         for k in range(k0, k1 + 1):
             image = reader.read(k)
-            mask[k - k0 + 1, 1:-1, 1:-1] = (
-                image[j0:j1 + 1, i0:i1 + 1, seg['layer']] == seg['label'])
+            inside = (image[j0:j1 + 1, i0:i1 + 1, seg['layer']]
+                      == seg['label'])
+            if step == 1:
+                mask[k - k0 + 1, 1:-1, 1:-1] = inside
+                continue
+            counts[:inside.shape[0], :inside.shape[1]] += inside
+            if (k - k0) % step == step - 1 or k == k1:
+                blocks = counts.reshape(n_j, step, n_i, step).sum(
+                    axis=(1, 3))
+                mask[(k - k0) // step + 1, 1:-1, 1:-1] = blocks >= half
+                counts[:] = 0
     finally:
         reader.close()
         progress.close()
@@ -399,7 +426,11 @@ def read_mask(seg_file, seg, quiet):
     if (z0, y0, x0) != (0, 0, 0) or (z1, y1, x1) != tuple(
             s - 1 for s in mask.shape):
         mask = np.ascontiguousarray(mask[z0:z1 + 1, y0:y1 + 1, x0:x1 + 1])
-    offset = np.array([i0 - 1 + x0, j0 - 1 + y0, k0 - 1 + z0], dtype=float)
+    # Mask index m (padded) is the block starting at file index
+    # first + (m - 1) * step; its center is (step - 1) / 2 further on.
+    offset = (np.array([i0, j0, k0], dtype=float)
+              + (np.array([x0, y0, z0], dtype=float) - 1) * step
+              + (step - 1) / 2)
     return mask, offset
 
 
@@ -407,8 +438,10 @@ def read_mask(seg_file, seg, quiet):
 # Building the surface (follows vtkBinaryLabelmapToClosedSurfaceConversionRule)
 # ---------------------------------------------------------------------------
 
-def build_surface(mask, ijk_to_world, method, smoothing, normals):
-    """Surface of the mask's voxels, in world coordinates."""
+def build_surface(mask, ijk_to_world, method, smoothing, normals,
+                  decimation=None, say=print):
+    """Surface of the mask's voxels, in world coordinates. `decimation`
+    is None or a dict of keyword arguments for meshtools.decimate()."""
     image = vtkImageData()
     nz, ny, nx = mask.shape
     image.SetDimensions(nx, ny, nz)
@@ -432,6 +465,10 @@ def build_surface(mask, ijk_to_world, method, smoothing, normals):
     if result.GetNumberOfPolys() == 0:
         return None
 
+    # Free the voxels before the mesh grows any further.
+    surface.SetInputData(None)
+    del image, scalars
+
     if smoothing > 0:
         # Slicer's mapping from its 0-1 smoothing factor.
         smoother = vtkWindowedSincPolyDataFilter()
@@ -445,10 +482,6 @@ def build_surface(mask, ijk_to_world, method, smoothing, normals):
         smoother.Update()
         result = smoother.GetOutput()
 
-    # Free the voxels before the mesh grows any further.
-    surface.SetInputData(None)
-    del image, scalars
-
     # IJK to world, in place on the points (what vtkTransformPolyDataFilter
     # does in Slicer, without a second copy of the mesh).
     points = vtk_to_numpy(result.GetPoints().GetData())
@@ -457,14 +490,16 @@ def build_surface(mask, ijk_to_world, method, smoothing, normals):
         points[start:start + (1 << 20)] = (block @ ijk_to_world[:3, :3].T
                                            + ijk_to_world[:3, 3])
     result.GetPoints().Modified()
+
+    # Decimation runs last, on the final coordinates, so the result is the
+    # same as running decimate-ply.py on the undecimated model. (Slicer
+    # decimates before smoothing, in voxel coordinates, with a different
+    # algorithm, vtkDecimatePro.)
+    if decimation:
+        say(f"Decimating {result.GetNumberOfPolys():,} triangles...")
+        result = decimate(result, **decimation)
     if normals and method == 'flying-edges':
-        normal_filter = vtkPolyDataNormals()
-        normal_filter.SetInputData(result)
-        normal_filter.ConsistencyOn()
-        normal_filter.SplittingOff()
-        normal_filter.Update()
-        result = normal_filter.GetOutput()
-        normal_filter.SetInputData(None)
+        result = compute_normals(result)
 
     # Slicer drops the label scalars so they don't colour the model.
     point_data = result.GetPointData()
@@ -476,47 +511,11 @@ def build_surface(mask, ijk_to_world, method, smoothing, normals):
     return result
 
 
-def write_ply(polydata, path, space, binary):
-    """Write `polydata` (triangulated) to `path` via a temporary file, so
-    `path` only ever holds a complete model."""
-    polys = polydata.GetPolys()
-    if (polydata.GetNumberOfStrips() == 0 and polydata.GetNumberOfLines() == 0
-            and polys.GetNumberOfConnectivityIds()
-            == 3 * polys.GetNumberOfCells()):
-        triangles = polydata    # already triangles: skip the copy
-    else:
-        triangle_filter = vtkTriangleFilter()
-        triangle_filter.SetInputData(polydata)
-        triangle_filter.Update()
-        triangles = triangle_filter.GetOutput()
-    writer = vtkPLYWriter()
-    writer.SetInputData(triangles)
-    if binary:
-        writer.SetFileTypeToBinary()
-    else:
-        writer.SetFileTypeToASCII()
-    writer.AddComment(f'SPACE={space}')
-    directory, name = os.path.split(os.path.abspath(path))
-    # Ends in .ply: VTK's PLY writer appends .ply to any other name.
-    temp = os.path.join(directory, f'.{name}.tmp-{os.getpid()}.ply')
-    writer.SetFileName(temp)
-    try:
-        ok = writer.Write()
-        if ok != 1 or writer.GetErrorCode() != 0:
-            raise SegError(f"VTK couldn't write '{path}' (is the directory "
-                           f"writable and is there space?).")
-        os.replace(temp, path)
-    finally:
-        if os.path.exists(temp):
-            os.remove(temp)
-    return triangles
-
-
 # ---------------------------------------------------------------------------
 # Reference volume check
 # ---------------------------------------------------------------------------
 
-def check_reference(volume_path, seg_file, mask, offset):
+def check_reference(volume_path, seg_file, mask, offset, step):
     """Warn if the segment's bounding box isn't inside the volume's."""
     header, _ = read_header(volume_path)
     if int(header['dimension']) != 3:
@@ -528,7 +527,8 @@ def check_reference(volume_path, seg_file, mask, offset):
     # Segment bounding box corners (voxel centers), in world coordinates,
     # then in the volume's continuous voxel indices.
     nz, ny, nx = mask.shape
-    low, high = offset + 1, offset + np.array([nx, ny, nz]) - 2
+    low = offset + step
+    high = offset + (np.array([nx, ny, nz]) - 2) * step
     corners = np.array([[a, b, c] for a in (low[0], high[0])
                         for b in (low[1], high[1])
                         for c in (low[2], high[2])]).T
@@ -543,12 +543,6 @@ def check_reference(volume_path, seg_file, mask, offset):
 
 
 # ---------------------------------------------------------------------------
-
-def peak_memory_mb():
-    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    # Bytes on macOS, kilobytes on Linux.
-    return peak / 2**20 if sys.platform == 'darwin' else peak / 2**10
-
 
 def main():
     parser = argparse.ArgumentParser(
@@ -577,6 +571,24 @@ def main():
                         help="Surface method, as in Slicer's conversion "
                              "parameters. Default: flying-edges (Slicer's "
                              "default).")
+    parser.add_argument("--downsample", type=int, default=1, metavar="N",
+                        help="Make the model from the segment at 1/N of its "
+                             "resolution: each N x N x N block of voxels "
+                             "becomes one voxel, set if at least half the "
+                             "block is in the segment. About N^2 times fewer "
+                             "triangles and much less memory, but structures "
+                             "thinner than about N voxels can close up or "
+                             "vanish. Default: 1 (full resolution).")
+    reduce = parser.add_mutually_exclusive_group()
+    reduce.add_argument("--decimate", type=float, metavar="FRACTION",
+                        help="Decimate the mesh (fast quadric), removing "
+                             "this fraction of its triangles: 0.9 keeps 10%%. "
+                             "Needs 'pip install fast-simplification'.")
+    reduce.add_argument("--target-triangles", type=int, metavar="N",
+                        help="Decimate the mesh to about N triangles.")
+    parser.add_argument("--skip-memory-check", action="store_true",
+                        help="Decimate even if the mesh looks too big for "
+                             "this machine's memory.")
     parser.add_argument("--no-normals", action="store_true",
                         help="Don't compute surface normals (smaller file, "
                              "less memory; Slicer computes them).")
@@ -596,6 +608,17 @@ def main():
                      "unless -l is given")
     if not 0.0 <= args.smoothing <= 1.0:
         parser.error("--smoothing must be between 0 and 1")
+    if args.downsample < 1:
+        parser.error("--downsample must be at least 1")
+    if args.decimate is not None and not 0.0 < args.decimate < 1.0:
+        parser.error("--decimate must be between 0 and 1 (e.g. 0.9)")
+    if args.target_triangles is not None and args.target_triangles < 4:
+        parser.error("--target-triangles must be at least 4")
+    decimation = None
+    if args.decimate is not None or args.target_triangles is not None:
+        decimation = {'reduction': args.decimate,
+                      'target_triangles': args.target_triangles,
+                      'skip_memory_check': args.skip_memory_check}
 
     def say(message):
         if not args.quiet:
@@ -619,21 +642,25 @@ def main():
             f"{seg_file.encoding}; segment '{seg['name']}' (ID {seg['id']}, "
             f"layer {seg['layer']}, label {seg['label']})")
 
-        mask, offset = read_mask(seg_file, seg, args.quiet)
+        step = args.downsample
+        mask, offset = read_mask(seg_file, seg, args.quiet, step)
         if mask is None:
             raise SegError(f"segment '{seg['name']}' is empty; no model "
                            f"written.")
+        first = np.round(offset + step - (step - 1) / 2).astype(int)
         say(f"Segment voxels: {int(mask.sum())} in a "
             f"{mask.shape[2] - 2} x {mask.shape[1] - 2} x {mask.shape[0] - 2}"
-            f" box starting at voxel {offset.astype(int) + 1}")
+            f" box starting at voxel {first}"
+            + (f" (downsampled {step}x)" if step > 1 else ""))
 
         if args.reference_volume:
-            if check_reference(args.reference_volume, seg_file, mask, offset):
+            if check_reference(args.reference_volume, seg_file, mask, offset,
+                               step):
                 say(f"Segment lies inside reference volume "
                     f"'{args.reference_volume}'.")
 
         ijk_to_world = np.eye(4)
-        ijk_to_world[:3, :3] = seg_file.directions
+        ijk_to_world[:3, :3] = seg_file.directions * step
         ijk_to_world[:3, 3] = seg_file.origin + seg_file.directions @ offset
         space = 'LPS'
         if args.ras:
@@ -641,20 +668,21 @@ def main():
             space = 'RAS'
 
         surface = build_surface(mask, ijk_to_world, args.method,
-                                args.smoothing, not args.no_normals)
+                                args.smoothing, not args.no_normals,
+                                decimation, say)
         del mask
         if surface is None:
             raise SegError(f"no surface could be made from segment "
                            f"'{seg['name']}'.")
-        written = write_ply(surface, args.output_ply_file, space,
-                            not args.ascii)
-    except SegError as e:
+        written = write_ply(surface, args.output_ply_file,
+                            [f'SPACE={space}'], not args.ascii)
+    except (SegError, MeshError) as e:
         sys.exit(f"Error: {e}")
     except KeyboardInterrupt:
         sys.exit("Interrupted; no model written.")
 
-    say(f"Wrote {args.output_ply_file}: {written.GetNumberOfPoints()} "
-        f"vertices, {written.GetNumberOfPolys()} triangles, {space}, "
+    say(f"Wrote {args.output_ply_file}: {written.GetNumberOfPoints():,} "
+        f"vertices, {written.GetNumberOfPolys():,} triangles, {space}, "
         f"{'smoothing ' + format(args.smoothing, 'g') if args.smoothing else 'no smoothing'}"
         f" ({time.time() - start:.1f} s, peak memory "
         f"{peak_memory_mb():.0f} MB)")
