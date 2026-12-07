@@ -60,7 +60,7 @@ If you already know your way around conda, the short version is:
 ```bash
 conda create -n amnh-zeiss-utils --override-channels -c conda-forge python=3.12
 conda activate amnh-zeiss-utils
-pip install globus-sdk pyside6 numpy olefile tifffile pynrrd tqdm
+pip install globus-sdk pyside6 numpy olefile tifffile pynrrd tqdm vtk
 ```
 
 That installs (almost) everything the scripts in this repo need. There may be
@@ -510,6 +510,104 @@ python subsample_segment.py brain.seg.nrrd --segments "Endocast" "Cranium"
 
 # Then run biomedisa (--allaxis required for multi-axis seeds):
 python -m biomedisa.interpolation scan.nrrd subsampled_brain.seg.nrrd --allaxis
+```
+
+### `segment-to-ply.py`
+
+Makes a PLY surface model of one segment of a Slicer segmentation
+(`.seg.nrrd`) from the command line: the same thing as "Show 3D", then
+"Export to model" in the Segmentations module, then saving the model as a
+`.ply`, but without Slicer. It uses the same VTK filters with the same
+settings as Slicer's closed surface conversion
+(`vtkBinaryLabelmapToClosedSurfaceConversionRule`), so the mesh and its
+position match what Slicer would save.
+
+It's quicker and much lighter on memory than doing it in Slicer, which loads
+every segment (and usually the source volume) and builds a surface for every
+segment when you press "Show 3D". This tool reads through the `.seg.nrrd`
+once, keeps only the chosen segment's bounding box (1 byte per voxel), and
+builds only that one surface. What's left of the memory use is mostly the
+mesh itself.
+
+```text
+usage: segment-to-ply.py [-h] -i INPUT_SEGMENTATION [-s SEGMENT]
+                         [-o OUTPUT_PLY_FILE] [-r REFERENCE_VOLUME]
+                         [--smoothing FACTOR]
+                         [--method {flying-edges,surface-nets}] [--no-normals]
+                         [--ras] [--ascii] [-l] [-q]
+
+Make a PLY surface model of one segment of a Slicer segmentation (.seg.nrrd),
+as Slicer's 'Show 3D' + 'Export to model' would, without Slicer.
+
+options:
+  -h, --help            show this help message and exit
+  -i, --input-segmentation INPUT_SEGMENTATION
+                        Slicer segmentation file (.seg.nrrd)
+  -s, --segment SEGMENT
+                        Name of the segment (or its segment ID, e.g.
+                        'Segment_1'). Required unless -l is given.
+  -o, --output-ply-file OUTPUT_PLY_FILE
+                        Output .ply file. Required unless -l is given.
+  -r, --reference-volume REFERENCE_VOLUME
+                        The segmentation's source volume (.nrrd). Optional and
+                        not needed for the model: only its header is read, to
+                        check the segment lies inside it.
+  --smoothing FACTOR    Slicer's smoothing factor, 0 (none) to 1 (strong).
+                        Default: 0, no smoothing. Slicer's own default is 0.5.
+  --method {flying-edges,surface-nets}
+                        Surface method, as in Slicer's conversion parameters.
+                        Default: flying-edges (Slicer's default).
+  --no-normals          Don't compute surface normals (smaller file, less
+                        memory; Slicer computes them).
+  --ras                 Write RAS coordinates (header 'SPACE=RAS') instead of
+                        LPS (Slicer's default).
+  --ascii               Write an ASCII PLY instead of binary.
+  -l, --list            List the segments in the file and exit.
+  -q, --quiet           Only print warnings and errors.
+```
+
+- **Picking the segment:** by its name as shown in Slicer (`-s endocast`),
+  or by its segment ID (`-s Segment_1`) if two segments share a name. `-l`
+  lists the segments in the file. Segments that share a labelmap layer are
+  handled.
+- **Smoothing is off by default**, unlike Slicer, whose default smoothing
+  factor is 0.5. `--smoothing` takes the same 0-1 factor as Slicer's "Show
+  3D" smoothing setting and gives the same result.
+- **Coordinates:** the model is written in LPS with `comment SPACE=LPS` in the
+  PLY header, which is what current Slicer versions write by default, so it lines
+  up with models saved from Slicer and loads in the right place. `--ras`
+  writes RAS instead. A transform applied to the segmentation in a Slicer
+  scene isn't saved in the `.seg.nrrd` and isn't applied here.
+- **The reference volume (`-r`) is optional.** The segmentation file holds its
+  own geometry, so the volume isn't needed to make the model. If given, only
+  its header is read, to warn if the segment lies outside it (which usually
+  means mismatched files).
+- **`--method surface-nets`** uses `vtkSurfaceNets3D`, Slicer's other
+  conversion method: faster, and a different mesh.
+  `--no-normals` skips the surface normals, making the file smaller.
+- **In a Makefile:** the exit status is 0 on success and 1 on any error,
+  including an empty segment or a misspelled segment name (the error lists
+  the names in the file). The model is written to a temporary file and renamed
+  into place at the end, so a failed or interrupted run never leaves a partial
+  `.ply` that `make` would think is up to date. `-q` turns off the progress
+  output.
+- **Requirements:** `vtk` (`pip install vtk`) in addition to `numpy`,
+  `pynrrd` and `tqdm`. Input can be raw, gzip or bzip2 encoded, with an
+  attached or detached (`.nhdr`) header.
+
+**Example:**
+
+```bash
+python segment-to-ply.py -i Segmentation.seg.nrrd -l
+python segment-to-ply.py -i Segmentation.seg.nrrd -s endocast -o models/Panthera_endocast.ply
+```
+
+and as a Makefile rule, so the model is rebuilt whenever the segmentation is
+saved again:
+
+```make
+models/Panthera_endocast.ply: Slicer\ files/Segmentation.seg.nrrd
+	python segment-to-ply.py -q -i "$<" -s endocast -o "$@"
 ```
 
 ### `restore_segmentation_dimensions.py`
